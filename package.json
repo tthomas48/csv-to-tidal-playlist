@@ -1,0 +1,38 @@
+{
+  "name": "csv-to-tidal-playlist",
+  "version": "0.1.0",
+  "description": "CLI: CSV artist names → TIDAL playlist (top tracks per artist)",
+  "type": "module",
+  "packageManager": "pnpm@11.1.1",
+  "engines": {
+    "node": ">=24"
+  },
+  "bin": {
+    "csv-to-tidal": "dist/cli.js"
+  },
+  "scripts": {
+    "build": "tsc",
+    "dev": "tsx src/cli.ts",
+    "start": "node dist/cli.js",
+    "test": "NODE_ENV=test pnpm exec mocha --import=tsx/esm -t 30000 'tests/**/*.test.ts' --exit",
+    "test-only": "NODE_ENV=test pnpm exec mocha --import=tsx/esm -t 30000 'tests/**/*.test.ts' --exit"
+  },
+  "dependencies": {
+    "@ngrok/ngrok": "^1.7.0",
+    "commander": "^14.0.3",
+    "csv-parse": "^6.2.1",
+    "ink": "^7.0.2",
+    "ink-select-input": "^6.2.0",
+    "open": "^11.0.0",
+    "react": "^19.2.6"
+  },
+  "devDependencies": {
+    "@types/mocha": "^10.0.10",
+    "@types/node": "^25.7.0",
+    "@types/react": "^19.2.14",
+    "chai": "^6.2.2",
+    "mocha": "^11.7.5",
+    "tsx": "^4.21.0",
+    "typescript": "^6.0.3"
+  }
+}
