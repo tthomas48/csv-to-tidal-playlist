@@ -1,7 +1,8 @@
 import type { ArtistSummary, TrackSummary } from './tidal/client.js';
+import { dedupeTracksPreserveOrder } from './trackDedupe.js';
 
 export function formatArtistOption(artist: ArtistSummary, previewTracks: TrackSummary[]): string {
-  const titles = previewTracks
+  const titles = dedupeTracksPreserveOrder(previewTracks)
     .slice(0, 2)
     .map((t) => t.title)
     .join(' · ');

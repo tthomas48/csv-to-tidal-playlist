@@ -1,6 +1,6 @@
 # CSV → TIDAL playlist
 
-CLI that reads artist names from a CSV (by default **no header row**; **column 1** is the name on each line), lets you pick the right TIDAL artist (with preview tracks), and builds **one** playlist with **up to five top tracks per row** (TIDAL catalog ordering from the artist’s tracks relationship).
+CLI that reads artist names from a CSV (by default **no header row**; **column 1** is the name on each line), lets you pick the right TIDAL artist (with preview tracks), and builds **one** playlist with **up to five tracks per row**: two random picks from a **deduped** slice of the artist’s top five relationship tracks, plus three random picks from their **ten most recent** catalog tracks (by release/stream date when the API provides it), with title deduping against the top slice. Details: [docs/BUSINESS_LOGIC.md](docs/BUSINESS_LOGIC.md).
 
 ## Prerequisites
 
@@ -37,6 +37,8 @@ pnpm run start -- import --csv ./artists.csv --column 4
 pnpm run start -- import --csv ./artists.csv --save-decisions ./import-decisions.jsonl
 # Recreate playlist from same CSV using saved picks (no TUI for matching rows)
 pnpm run start -- import --csv ./artists.csv --replay-decisions ./import-decisions.jsonl
+# Same artists, but new track picks (still no search / artist TUI when rows match)
+pnpm run start -- import --csv ./artists.csv --replay-decisions ./import-decisions.jsonl --replay-regenerate-tracks
 ```
 
 Options:
@@ -48,6 +50,7 @@ Options:
 - `--candidates <n>` — max artists to load for the picker (default `6`).
 - `--save-decisions <path>` — truncate then append one JSON line per resolved row (for replay after a crash or to avoid the TUI later).
 - `--replay-decisions <path>` — reuse saved outcomes when row index and query match the CSV (combine with the same `--csv` / column flags as the original run).
+- `--replay-regenerate-tracks` — with `--replay-decisions` only: keep each saved **artist** but re-fetch catalog and re-run track selection (new titles/ids); still no search or artist picker for matching rows.
 
 Tokens are stored at `~/.config/csv-to-tidal-playlist/tokens.json` by default (`TIDAL_TOKEN_PATH` overrides). Treat that file as a secret.
 

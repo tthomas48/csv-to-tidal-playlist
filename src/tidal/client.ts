@@ -11,6 +11,17 @@ const JSON_HEADERS = {
 /** TIDAL Open API limit for `POST …/playlists/{id}/relationships/items` `data` array size. */
 export const PLAYLIST_ITEMS_MAX_PER_REQUEST = 20;
 
+/** Same batch size for `DELETE …/relationships/items` (JSON:API `data` array). */
+export const PLAYLIST_ITEMS_MAX_DELETE_PER_REQUEST = PLAYLIST_ITEMS_MAX_PER_REQUEST;
+
+const PLAYLIST_LIST_PAGE_SIZE = 50;
+
+/** Resource identifier for a playlist row (track or video, etc.). */
+export type PlaylistItemRef = {
+  type: string;
+  id: string;
+};
+
 export type ArtistSummary = {
   id: string;
   name: string;
@@ -111,6 +122,29 @@ export class TidalClient {
     return fromIncluded.slice(0, limit);
   }
 
+  /**
+   * Up to `limit` tracks biased toward newest catalog releases.
+   * Uses `include=tracks,albums` and sorts by track `streamStartDate` / `releaseDate` or primary album `releaseDate`.
+   * If no dates are present, falls back to the relationship document order (same as top-tracks ordering).
+   */
+  async getArtistRecentTracks(artistId: string, limit: number): Promise<TrackSummary[]> {
+    const cc = encodeURIComponent(this.cfg.countryCode);
+    const basePath = `${this.cfg.apiBase}/artists/${encodeURIComponent(
+      artistId,
+    )}/relationships/tracks?countryCode=${cc}&collapseBy=NONE&include=tracks,albums`;
+    let doc: JsonApiDocument;
+    try {
+      doc = (await this.requestJson('GET', `${basePath}&page[size]=100`)) as JsonApiDocument;
+    } catch (e) {
+      if (e instanceof TidalApiError && e.status === 400) {
+        doc = (await this.requestJson('GET', basePath)) as JsonApiDocument;
+      } else {
+        throw e;
+      }
+    }
+    return pickRecentTracksFromRelationshipDoc(doc, limit);
+  }
+
   async createPlaylist(name: string, description?: string): Promise<string> {
     const cc = encodeURIComponent(this.cfg.countryCode);
     const url = `${this.cfg.apiBase}/playlists?countryCode=${cc}`;
@@ -145,6 +179,85 @@ export class TidalClient {
       await this.requestJson('POST', baseUrl, payload);
     }
   }
+
+  /**
+   * Paginates GET `/playlists` with `filter[owners.id]`, returns playlist ids whose `name` equals `exactName`.
+   * Pass the literal `"me"` for the authenticated user (TIDAL Open API); a concrete user id also works.
+   */
+  async findOwnedPlaylistIdsByName(ownerUserId: string, exactName: string): Promise<string[]> {
+    const cc = encodeURIComponent(this.cfg.countryCode);
+    const owner = encodeURIComponent(ownerUserId);
+    const matches: string[] = [];
+    const seen = new Set<string>();
+    let url: string | undefined =
+      `${this.cfg.apiBase}/playlists?countryCode=${cc}&filter[owners.id]=${owner}&page[size]=${PLAYLIST_LIST_PAGE_SIZE}`;
+    while (url) {
+      const doc = (await this.requestJson('GET', url)) as JsonApiDocument;
+      const rows = hydrateIdentifiers(doc, doc.included);
+      for (const r of rows) {
+        if (r.type !== 'playlists') continue;
+        const plName = String(r.attributes?.name ?? '');
+        if (plName === exactName && !seen.has(r.id)) {
+          seen.add(r.id);
+          matches.push(r.id);
+        }
+      }
+      url = doc.links?.next ? resolveJsonApiNextUrl(this.cfg.apiBase, doc.links.next) : undefined;
+    }
+    return matches;
+  }
+
+  /**
+   * All item resource identifiers (type + id) in playlist order, for DELETE payloads.
+   */
+  async getPlaylistItemResourceRefs(playlistId: string): Promise<PlaylistItemRef[]> {
+    const cc = encodeURIComponent(this.cfg.countryCode);
+    const refs: PlaylistItemRef[] = [];
+    let url: string | undefined =
+      `${this.cfg.apiBase}/playlists/${encodeURIComponent(
+        playlistId,
+      )}/relationships/items?countryCode=${cc}&page[size]=100`;
+    while (url) {
+      const doc = (await this.requestJson('GET', url)) as JsonApiDocument;
+      for (const row of asArray(doc.data)) {
+        const t = (row as { type?: string }).type;
+        const id = (row as { id?: string }).id;
+        if (t && id) refs.push({ type: t, id });
+      }
+      url = doc.links?.next ? resolveJsonApiNextUrl(this.cfg.apiBase, doc.links.next) : undefined;
+    }
+    return refs;
+  }
+
+  async removePlaylistItems(playlistId: string, refs: PlaylistItemRef[]): Promise<void> {
+    if (refs.length === 0) return;
+    const cc = encodeURIComponent(this.cfg.countryCode);
+    const baseUrl = `${this.cfg.apiBase}/playlists/${encodeURIComponent(
+      playlistId,
+    )}/relationships/items?countryCode=${cc}`;
+    const max = PLAYLIST_ITEMS_MAX_DELETE_PER_REQUEST;
+    for (let i = 0; i < refs.length; i += max) {
+      const slice = refs.slice(i, i + max);
+      await this.requestJson('DELETE', baseUrl, { data: slice });
+    }
+  }
+}
+
+/**
+ * JSON:API `links.next` is sometimes a root-relative path (`/playlists?…`) while `apiBase` is
+ * `https://host/…/v2`. Node `fetch` requires an absolute URL; join origin + api path prefix + href.
+ */
+function resolveJsonApiNextUrl(apiBase: string, href: string): string {
+  const t = href.trim();
+  if (!t) return t;
+  if (t.startsWith('http://') || t.startsWith('https://')) return t;
+  const base = apiBase.replace(/\/$/, '');
+  if (t.startsWith('/')) {
+    const root = new URL(base);
+    const pathPrefix = root.pathname.replace(/\/+$/, '');
+    return `${root.origin}${pathPrefix}${t}`;
+  }
+  return `${base}/${t}`;
 }
 
 function parseArtist(r: JsonApiResource): ArtistSummary {
@@ -157,4 +270,79 @@ function parseTrack(r: JsonApiResource): TrackSummary | null {
   const title = r.attributes?.title;
   if (title == null) return null;
   return { id: r.id, title: String(title) };
+}
+
+function firstRelationshipResourceId(
+  r: JsonApiResource,
+  relationshipName: string,
+): string | undefined {
+  const data = (r as { relationships?: Record<string, { data?: unknown }> }).relationships?.[
+    relationshipName
+  ]?.data;
+  const first = asArray(data)[0] as { id?: string } | undefined;
+  return typeof first?.id === 'string' ? first.id : undefined;
+}
+
+function parseInstantMs(v: unknown): number {
+  if (typeof v !== 'string' || !v.trim()) return 0;
+  const ms = Date.parse(v);
+  return Number.isFinite(ms) ? ms : 0;
+}
+
+/** Best-effort release / stream time for sorting (newest first). */
+function trackReleaseTimeMs(r: JsonApiResource, included: JsonApiResource[] | undefined): number {
+  const attrs = r.attributes ?? {};
+  for (const key of ['streamStartDate', 'releaseDate', 'streamStartAt'] as const) {
+    const ms = parseInstantMs(attrs[key]);
+    if (ms > 0) return ms;
+  }
+  const albumId = firstRelationshipResourceId(r, 'albums');
+  if (albumId) {
+    const album = findIncluded(included, 'albums', albumId);
+    const ms = parseInstantMs(album?.attributes?.releaseDate);
+    if (ms > 0) return ms;
+  }
+  return 0;
+}
+
+function dedupeTrackIdsPreserveOrder(tracks: TrackSummary[]): TrackSummary[] {
+  const seen = new Set<string>();
+  const out: TrackSummary[] = [];
+  for (const t of tracks) {
+    if (seen.has(t.id)) continue;
+    seen.add(t.id);
+    out.push(t);
+  }
+  return out;
+}
+
+function pickRecentTracksFromRelationshipDoc(doc: JsonApiDocument, limit: number): TrackSummary[] {
+  const trackRefs = asArray(doc.data).filter((d) => (d as { type?: string }).type === 'tracks');
+  type Row = { track: TrackSummary; ms: number; idx: number };
+  const rows: Row[] = [];
+  for (let idx = 0; idx < trackRefs.length; idx++) {
+    const ref = trackRefs[idx]!;
+    const id = (ref as { id: string }).id;
+    const full = findIncluded(doc.included, 'tracks', id) ?? (ref as JsonApiResource);
+    const track = parseTrack(full);
+    if (!track) continue;
+    rows.push({ track, ms: trackReleaseTimeMs(full, doc.included), idx });
+  }
+  if (rows.length === 0) return [];
+
+  const allUndated = rows.every((r) => r.ms === 0);
+  if (allUndated) {
+    return dedupeTrackIdsPreserveOrder(rows.map((r) => r.track)).slice(0, limit);
+  }
+
+  rows.sort((a, b) => b.ms - a.ms || a.idx - b.idx);
+  const out: TrackSummary[] = [];
+  const seen = new Set<string>();
+  for (const r of rows) {
+    if (seen.has(r.track.id)) continue;
+    seen.add(r.track.id);
+    out.push(r.track);
+    if (out.length >= limit) break;
+  }
+  return out;
 }

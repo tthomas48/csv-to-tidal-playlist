@@ -22,23 +22,35 @@
 
 ## Interactive vs `--auto-first`
 
-- **Default (interactive):** For each CSV row, the CLI fetches up to five tracks per candidate (same source as the final pick), formats a short label (first two titles + optional popularity), and shows an Ink list. The user can choose an artist or **Skip this row**. If a candidate’s name is an **exact** match for the CSV cell (case-insensitive, trimmed) and **popularity is at least 60%** (TIDAL’s 0–1 `popularity` field), that row is **selected first** when the list opens; if several qualify, the highest popularity wins. Otherwise the cursor starts on the first search hit.
+- **Default (interactive):** For each CSV row, the CLI fetches up to five tracks per candidate (same source as the **top** slice used for the final mix), formats a short label (**first two titles after title deduplication** + optional popularity), and shows an Ink list. The user can choose an artist or **Skip this row**. If a candidate’s name is an **exact** match for the CSV cell (case-insensitive, trimmed) and **popularity is at least 60%** (TIDAL’s 0–1 `popularity` field), that row is **selected first** when the list opens; if several qualify, the highest popularity wins. Otherwise the cursor starts on the first search hit.
 - **`--auto-first`:** Skips the TUI and uses the **first** search hit. Faster and script-friendly; wrong-artist risk if names collide.
 
-## “Top five tracks”
+## Per-row track mix (up to five tracks)
 
-- Tracks come from `GET /v2/artists/{id}/relationships/tracks?collapseBy=NONE&include=tracks`. The first **five** resources in the first page are used (TIDAL’s ordering; not user star ratings). Fewer than five may be returned for sparse catalogs.
+- **Top slice:** `GET /v2/artists/{id}/relationships/tracks?collapseBy=NONE&include=tracks` — the first **five** relationship resources (TIDAL’s ordering; typically popularity-oriented). Fewer than five may be returned for sparse catalogs.
+- **Title deduplication:** Tracks are grouped by a **canonical title** derived only for matching: trim, collapse whitespace, English case-fold, strip repeated trailing `(...)` / `[...]` segments (e.g. re-releases), strip a trailing `feat.` / `ft.` / `featuring` clause, then the first track in API order is kept per group. This can **merge** unrelated titles if they normalize the same, or **split** the same recording if titles differ too much — see tradeoffs below.
+- **Random picks from top:** After deduplication, **two** distinct tracks are chosen uniformly at random from that deduped top slice (or fewer if the slice has fewer than two tracks).
+- **Recent slice:** `GET /v2/artists/{id}/relationships/tracks?collapseBy=NONE&include=tracks,albums` (with `page[size]=100` when accepted; on **400**, the same URL is retried **without** `page[size]`). Tracks are sorted by **newest first** using, when present, track `streamStartDate` / `releaseDate` / `streamStartAt` or the primary related album’s `releaseDate`. If **no** parseable dates appear on the page, order falls back to the **relationship document order** (same as the raw top slice — not a true “recent” ordering). The first **ten** unique track ids after that sort define the recent pool.
+- **Recent picks:** The recent pool is title-deduplicated, then any track whose canonical title matches **any** track in the **deduped top-five slice** is removed. **Three** distinct tracks are chosen uniformly at random from what remains (or fewer if not enough tracks).
+- **Merge and cap:** Final row order is **top picks first**, then **recent picks**, then **backfill** in deduped-top API order, then remaining filtered-recent order, until there are **five unique track ids** or no more candidates. `--save-decisions` stores this final list.
+
+### Canonical-title tradeoffs
+
+- **False merge:** Two different songs that normalize to the same canonical string (for example very short titles plus heavy bracket stripping) can be treated as one; only the earlier API hit is kept for deduping and sampling pools.
+- **False split:** Two versions of the “same” song with unrelated titles will not dedupe (no ISRC or audio fingerprinting).
+- **Replay:** `--replay-decisions` reuses the **saved track ids** from a prior run by default; it does not re-run random selection or re-fetch recent tracks. **`--replay-regenerate-tracks`** (with `--replay-decisions` only) keeps the saved artist but picks a **new** track set each run.
 
 ## Playlist
 
 - One playlist is created after all rows are processed, unless `--dry-run` is set.
-- Tracks are appended in **CSV row order**; within a row, tracks keep API order.
+- **Same title as an existing playlist:** After tracks are resolved, the tool lists your playlists with `GET /v2/playlists?filter[owners.id]=me` (TIDAL’s alias for the authenticated user) and compares **exact** playlist `name` to `--playlist-name` (or the default dated title). If none match, it creates a new playlist; if one or more match, it prompts or uses `--on-duplicate` (`replace` clears items then adds, `append` adds, `skip` does nothing).
+- Tracks are appended in **CSV row order**; within a row, order follows the merge rule above (not raw TIDAL top order).
 - Items are added via repeated `POST …/relationships/items` calls; each request body’s `data` array may contain **at most 20** track references (TIDAL limit). The client splits larger playlists automatically.
 
 ## Row decisions file (`--save-decisions` / `--replay-decisions`)
 
 - **`--save-decisions <path>`:** The file is **truncated** at import start, then one **JSON line** is appended per CSV row after resolution (picked tracks, user skip, no-results, or no-tracks). Rows that hit **search errors** are not recorded so a later run retries them.
-- **`--replay-decisions <path>`:** For each row index, if a line exists and its `query` matches the current CSV cell, that outcome is reused (skips search and the artist TUI for that row). Mismatched query logs `[replay] … re-resolving`.
+- **`--replay-decisions <path>`:** For each row index, if a line exists and its `query` matches the current CSV cell, that outcome is reused: **skips search and the artist TUI**. By default, resolved rows also reuse the saved **`trackIds` / `trackTitles`**. With **`--replay-regenerate-tracks`**, the saved **`artistId`** / **`artistName`** are kept but the tool **re-fetches** the artist top slice and **re-runs** the same track-selection pipeline as a normal import (new random picks). Mismatched query logs `[replay] … re-resolving`.
 - Do not point **`--save-decisions` and `--replay-decisions` at the same file** in one run.
 
 ## Throttling and retries

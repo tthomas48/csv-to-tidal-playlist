@@ -9,7 +9,9 @@ import { loginInteractive } from './oauth/login.js';
 loadEnvFile();
 
 const program = new Command();
-program.name('csv-to-tidal').description('CSV artists → TIDAL playlist (top 5 tracks each)');
+program
+  .name('csv-to-tidal')
+  .description('CSV artists → TIDAL playlist (deduped top + recent mix, up to 5 tracks per row)');
 
 program
   .command('login')
@@ -33,10 +35,18 @@ program
   .option('--auto-first', 'Use first search hit (no TUI; risky for ambiguous names)')
   .option('--dry-run', 'Resolve tracks but do not create playlist')
   .option(
+    '--on-duplicate <mode>',
+    'If playlist title exists: replace (clear items then add), append, or skip (use with --auto-first or non-interactive)',
+  )
+  .option(
     '--save-decisions <path>',
     'Truncate then append one JSON line per row outcome (for --replay-decisions)',
   )
   .option('--replay-decisions <path>', 'Reuse saved row outcomes when row index and query match the CSV')
+  .option(
+    '--replay-regenerate-tracks',
+    'With --replay-decisions only: keep saved artist per row but re-fetch top slice and re-run track selection (no search/TUI)',
+  )
   .option('--candidates <n>', 'Max artist candidates to fetch', (v) => parseInt(v, 10), 6)
   .option('--min-interval-ms <n>', 'Min delay between TIDAL API calls', (v) => parseInt(v, 10))
   .action(async (opts: {
@@ -46,14 +56,25 @@ program
     playlistName?: string;
     autoFirst?: boolean;
     dryRun?: boolean;
+    onDuplicate?: string;
     saveDecisions?: string;
     replayDecisions?: string;
+    replayRegenerateTracks?: boolean;
     candidates: number;
     minIntervalMs?: number;
   }) => {
     if (opts.saveDecisions && opts.replayDecisions) {
       if (path.resolve(opts.saveDecisions) === path.resolve(opts.replayDecisions)) {
         throw new Error('--save-decisions and --replay-decisions must not be the same file');
+      }
+    }
+    if (opts.replayRegenerateTracks && !opts.replayDecisions) {
+      throw new Error('--replay-regenerate-tracks requires --replay-decisions');
+    }
+    const dup = opts.onDuplicate?.trim();
+    if (dup != null && dup !== '') {
+      if (!['replace', 'append', 'skip'].includes(dup)) {
+        throw new Error('--on-duplicate must be replace, append, or skip');
       }
     }
     await importArtistsFromCsv({
@@ -63,10 +84,15 @@ program
       playlistName: opts.playlistName,
       autoFirst: Boolean(opts.autoFirst),
       dryRun: Boolean(opts.dryRun),
+      onDuplicate:
+        dup != null && dup !== ''
+          ? (dup as 'replace' | 'append' | 'skip')
+          : undefined,
       minIntervalMs: opts.minIntervalMs,
       candidateCount: Number.isFinite(opts.candidates) ? opts.candidates : 6,
       saveDecisionsPath: opts.saveDecisions,
       replayDecisionsPath: opts.replayDecisions,
+      replayRegenerateTracks: Boolean(opts.replayRegenerateTracks),
     });
   });
 

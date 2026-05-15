@@ -1,7 +1,7 @@
 {
   "name": "csv-to-tidal-playlist",
   "version": "0.1.0",
-  "description": "CLI: CSV artist names → TIDAL playlist (top tracks per artist)",
+  "description": "CLI: CSV artist names → TIDAL playlist (deduped top + recent tracks per row)",
   "type": "module",
   "packageManager": "pnpm@11.1.1",
   "engines": {

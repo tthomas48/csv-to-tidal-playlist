@@ -12,6 +12,7 @@ import {
 import { findDefaultArtistListIndex } from './defaultArtistIndex.js';
 import { loadOrRefreshAccessToken } from './oauth/session.js';
 import { formatArtistOption } from './pickerOptions.js';
+import { selectTracksForArtistRow } from './selectRowTracks.js';
 import { TidalClient, type ArtistSummary, type TrackSummary } from './tidal/client.js';
 
 export type ImportOptions = {
@@ -28,6 +29,13 @@ export type ImportOptions = {
   saveDecisionsPath?: string;
   /** Use saved decisions when row index and query match the CSV. */
   replayDecisionsPath?: string;
+  /**
+   * With `--replay-decisions` only: reuse saved artist per row but fetch catalog again and
+   * re-run track selection (dedupe + random mix). Implies API calls per resolved row.
+   */
+  replayRegenerateTracks?: boolean;
+  /** When a playlist with the same title already exists: replace, append, or skip (non-interactive / --auto-first). */
+  onDuplicate?: 'replace' | 'append' | 'skip';
 };
 
 export async function importArtistsFromCsv(opts: ImportOptions): Promise<void> {
@@ -35,6 +43,9 @@ export async function importArtistsFromCsv(opts: ImportOptions): Promise<void> {
     if (path.resolve(opts.saveDecisionsPath) === path.resolve(opts.replayDecisionsPath)) {
       throw new Error('saveDecisionsPath and replayDecisionsPath must not be the same file');
     }
+  }
+  if (opts.replayRegenerateTracks && !opts.replayDecisionsPath) {
+    throw new Error('replayRegenerateTracks requires replayDecisionsPath (--replay-decisions)');
   }
   const cfg = loadConfig(
     opts.minIntervalMs != null ? { minIntervalMs: opts.minIntervalMs } : {},
@@ -52,6 +63,12 @@ export async function importArtistsFromCsv(opts: ImportOptions): Promise<void> {
 
   if (opts.saveDecisionsPath) {
     await truncateDecisionsFile(opts.saveDecisionsPath);
+  }
+
+  if (opts.replayRegenerateTracks) {
+    console.info(
+      '[replay] Regenerating tracks from saved artists (--replay-regenerate-tracks); search/TUI skipped for matching rows.',
+    );
   }
 
   const trackIds: string[] = [];
@@ -72,13 +89,29 @@ export async function importArtistsFromCsv(opts: ImportOptions): Promise<void> {
     let candidates: ArtistSummary[] | undefined;
 
     if (replay && decisionMatchesQuery(replay, query)) {
-      usedReplay = true;
       if (isResolvedDecision(replay)) {
         chosenId = replay.artistId;
-        topFive = replay.trackIds.map((id, i) => ({
-          id,
-          title: replay.trackTitles[i] ?? '',
-        }));
+        if (opts.replayRegenerateTracks) {
+          topFive = await client.getArtistTopTracks(chosenId, 5);
+          topFive = await selectTracksForArtistRow(client, chosenId, topFive);
+          if (topFive.length === 0) {
+            console.warn(`[no-tracks] ${query} (artist ${chosenId}, replay-regenerate-tracks)`);
+            await persist({
+              version: 1,
+              rowIndex,
+              query,
+              skipped: true,
+              reason: 'no-tracks',
+            });
+            continue;
+          }
+        } else {
+          usedReplay = true;
+          topFive = replay.trackIds.map((id, i) => ({
+            id,
+            title: replay.trackTitles[i] ?? '',
+          }));
+        }
       } else {
         if (replay.reason === 'user') console.warn(`[skipped] ${query}`);
         else if (replay.reason === 'no-results') console.warn(`[no-results] ${query}`);
@@ -146,6 +179,8 @@ export async function importArtistsFromCsv(opts: ImportOptions): Promise<void> {
         topFive = match?.tracks ?? [];
       }
 
+      topFive = await selectTracksForArtistRow(client, chosenId, topFive);
+
       if (topFive.length === 0) {
         console.warn(`[no-tracks] ${query} (artist ${chosenId})`);
         await persist({
@@ -159,10 +194,11 @@ export async function importArtistsFromCsv(opts: ImportOptions): Promise<void> {
       }
     }
 
-    const artistName =
-      usedReplay && replay && isResolvedDecision(replay)
-        ? replay.artistName
-        : (candidates?.find((c) => c.id === chosenId)?.name ?? chosenId);
+    const replayResolved =
+      replay && decisionMatchesQuery(replay, query) && isResolvedDecision(replay);
+    const artistName = replayResolved
+      ? replay.artistName
+      : (candidates?.find((c) => c.id === chosenId)?.name ?? chosenId);
 
     trackIds.push(...topFive.map((t) => t.id));
     rows.push({
@@ -190,10 +226,27 @@ export async function importArtistsFromCsv(opts: ImportOptions): Promise<void> {
   const name =
     opts.playlistName ?? `CSV import ${new Date().toISOString().slice(0, 10)}`;
 
+  const playlistDescription = 'Created by csv-to-tidal-playlist';
+
+  /** TIDAL `GET /playlists` accepts `filter[owners.id]=me` for the authenticated user (no JWT parsing). */
+  let existingPlaylistIds: string[] = [];
+  try {
+    existingPlaylistIds = await client.findOwnedPlaylistIdsByName('me', name);
+  } catch (e) {
+    console.warn('[playlist-lookup] Failed to list playlists:', e);
+  }
+
   if (opts.dryRun) {
     console.log(
       JSON.stringify(
-        { dryRun: true, playlistName: name, trackCount: trackIds.length, rows },
+        {
+          dryRun: true,
+          playlistName: name,
+          trackCount: trackIds.length,
+          rows,
+          existingPlaylistIds,
+          duplicateNameCollision: existingPlaylistIds.length > 0,
+        },
         null,
         2,
       ),
@@ -206,7 +259,61 @@ export async function importArtistsFromCsv(opts: ImportOptions): Promise<void> {
     return;
   }
 
-  const pl = await client.createPlaylist(name, 'Created by csv-to-tidal-playlist');
-  await client.addTracksToPlaylist(pl, trackIds);
-  console.log(`Playlist "${name}" created (${pl}) with ${trackIds.length} tracks.`);
+  if (existingPlaylistIds.length === 0) {
+    const pl = await client.createPlaylist(name, playlistDescription);
+    await client.addTracksToPlaylist(pl, trackIds);
+    console.log(`Playlist "${name}" created (${pl}) with ${trackIds.length} tracks.`);
+    return;
+  }
+
+  const canPrompt = process.stdin.isTTY === true && process.stdout.isTTY === true;
+
+  let chosenPlaylistId: string;
+  if (existingPlaylistIds.length > 1) {
+    if (!(canPrompt && !opts.autoFirst)) {
+      throw new Error(
+        `Multiple playlists named "${name}" exist (ids: ${existingPlaylistIds.join(', ')}). Run without --auto-first in an interactive terminal to choose one, or remove duplicates.`,
+      );
+    }
+    const { pickPlaylistIdInteractive } = await import('./tui/playlistDuplicatePrompt.js');
+    chosenPlaylistId = await pickPlaylistIdInteractive({
+      playlistName: name,
+      ids: existingPlaylistIds,
+    });
+  } else {
+    chosenPlaylistId = existingPlaylistIds[0]!;
+  }
+
+  let action: 'replace' | 'append' | 'skip';
+  if (opts.onDuplicate) {
+    action = opts.onDuplicate;
+  } else if (canPrompt && !opts.autoFirst) {
+    const { pickDuplicatePlaylistActionInteractive } = await import(
+      './tui/playlistDuplicatePrompt.js'
+    );
+    action = await pickDuplicatePlaylistActionInteractive({
+      playlistName: name,
+      playlistId: chosenPlaylistId,
+    });
+  } else {
+    throw new Error(
+      `A playlist named "${name}" already exists (id: ${chosenPlaylistId}). Set --on-duplicate replace|append|skip (required in non-interactive mode or with --auto-first).`,
+    );
+  }
+
+  if (action === 'skip') {
+    console.log(`Left existing playlist "${name}" unchanged (${chosenPlaylistId}).`);
+    return;
+  }
+
+  if (action === 'replace') {
+    const refs = await client.getPlaylistItemResourceRefs(chosenPlaylistId);
+    await client.removePlaylistItems(chosenPlaylistId, refs);
+  }
+  await client.addTracksToPlaylist(chosenPlaylistId, trackIds);
+  if (action === 'replace') {
+    console.log(`Playlist "${name}" replaced (${chosenPlaylistId}) with ${trackIds.length} tracks.`);
+  } else {
+    console.log(`Playlist "${name}" (${chosenPlaylistId}): appended ${trackIds.length} tracks.`);
+  }
 }
