@@ -20,6 +20,8 @@ const PLAYLIST_LIST_PAGE_SIZE = 50;
 export type PlaylistItemRef = {
   type: string;
   id: string;
+  /** Playlist-item row id from GET `…/relationships/items` (`meta.itemId`); required for DELETE. */
+  itemId: string;
 };
 
 export type ArtistSummary = {
@@ -196,7 +198,11 @@ export class TidalClient {
       const rows = hydrateIdentifiers(doc, doc.included);
       for (const r of rows) {
         if (r.type !== 'playlists') continue;
-        const plName = String(r.attributes?.name ?? '');
+        let plName = String(r.attributes?.name ?? '');
+        if (!plName) {
+          const full = await this.getPlaylistResource(r.id);
+          plName = String(full?.attributes?.name ?? '');
+        }
         if (plName === exactName && !seen.has(r.id)) {
           seen.add(r.id);
           matches.push(r.id);
@@ -205,6 +211,16 @@ export class TidalClient {
       url = doc.links?.next ? resolveJsonApiNextUrl(this.cfg.apiBase, doc.links.next) : undefined;
     }
     return matches;
+  }
+
+  /** GET `/playlists/{id}` — used when collection responses are identifier-only stubs. */
+  async getPlaylistResource(playlistId: string): Promise<JsonApiResource | null> {
+    const cc = encodeURIComponent(this.cfg.countryCode);
+    const url = `${this.cfg.apiBase}/playlists/${encodeURIComponent(playlistId)}?countryCode=${cc}`;
+    const doc = (await this.requestJson('GET', url)) as JsonApiDocument;
+    const row = asArray(doc.data)[0] as JsonApiResource | undefined;
+    if (!row || row.type !== 'playlists') return null;
+    return findIncluded(doc.included, 'playlists', row.id) ?? row;
   }
 
   /**
@@ -222,7 +238,8 @@ export class TidalClient {
       for (const row of asArray(doc.data)) {
         const t = (row as { type?: string }).type;
         const id = (row as { id?: string }).id;
-        if (t && id) refs.push({ type: t, id });
+        const itemId = (row as { meta?: { itemId?: string } }).meta?.itemId;
+        if (t && id && itemId) refs.push({ type: t, id, itemId });
       }
       url = doc.links?.next ? resolveJsonApiNextUrl(this.cfg.apiBase, doc.links.next) : undefined;
     }
@@ -238,7 +255,16 @@ export class TidalClient {
     const max = PLAYLIST_ITEMS_MAX_DELETE_PER_REQUEST;
     for (let i = 0; i < refs.length; i += max) {
       const slice = refs.slice(i, i + max);
-      await this.requestJson('DELETE', baseUrl, { data: slice });
+      const data = slice.map((ref) => {
+        if (!ref.itemId) {
+          throw new TidalApiError(
+            `Playlist item DELETE requires meta.itemId (${ref.type}/${ref.id})`,
+            400,
+          );
+        }
+        return { type: ref.type, id: ref.id, meta: { itemId: ref.itemId } };
+      });
+      await this.requestJson('DELETE', baseUrl, { data });
     }
   }
 }

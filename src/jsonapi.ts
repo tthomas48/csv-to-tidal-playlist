@@ -23,6 +23,9 @@ export function hydrateIdentifiers(
   return rows.map((row) => {
     const id = (row as { id: string }).id;
     const type = (row as { type: string }).type;
-    return findIncluded(inc, type, id) ?? { id, type };
+    // Prefer `included` copy when present; otherwise keep primary `data` (it may carry
+    // `attributes` even when not duplicated in `included`). Do not fall back to `{ id, type }`
+    // only — that drops inline attributes (e.g. GET /playlists collection).
+    return findIncluded(inc, type, id) ?? (row as JsonApiResource);
   });
 }

@@ -235,6 +235,64 @@ describe('TidalClient (mock fetch)', () => {
     expect(ids).to.deep.equal(['pl-x']);
   });
 
+  it('findOwnedPlaylistIdsByName matches names on primary data without included', async () => {
+    const mockFetch = async (url: string) => {
+      expect(String(url)).to.include('/playlists?');
+      return new Response(
+        JSON.stringify({
+          data: [
+            { id: 'p1', type: 'playlists', attributes: { name: 'Alpha' } },
+            { id: 'p2', type: 'playlists', attributes: { name: 'Beta' } },
+          ],
+        }),
+        { status: 200 },
+      );
+    };
+    const c = new TidalClient(cfg(), 'tok', 0, mockFetch as typeof fetch);
+    const ids = await c.findOwnedPlaylistIdsByName('me', 'Beta');
+    expect(ids).to.deep.equal(['p2']);
+  });
+
+  it('findOwnedPlaylistIdsByName GETs each playlist when collection returns identifier-only stubs', async () => {
+    let detailGets = 0;
+    const mockFetch = async (url: string) => {
+      if (String(url).includes('/playlists?')) {
+        return new Response(
+          JSON.stringify({
+            data: [
+              { id: 'stub-1', type: 'playlists' },
+              { id: 'stub-2', type: 'playlists' },
+            ],
+          }),
+          { status: 200 },
+        );
+      }
+      if (String(url).includes('/playlists/stub-1?')) {
+        detailGets += 1;
+        return new Response(
+          JSON.stringify({
+            data: { id: 'stub-1', type: 'playlists', attributes: { name: 'Skip Me' } },
+          }),
+          { status: 200 },
+        );
+      }
+      if (String(url).includes('/playlists/stub-2?')) {
+        detailGets += 1;
+        return new Response(
+          JSON.stringify({
+            data: { id: 'stub-2', type: 'playlists', attributes: { name: 'Wanted Title' } },
+          }),
+          { status: 200 },
+        );
+      }
+      return new Response('not found', { status: 404 });
+    };
+    const c = new TidalClient(cfg(), 'tok', 0, mockFetch as typeof fetch);
+    const ids = await c.findOwnedPlaylistIdsByName('me', 'Wanted Title');
+    expect(ids).to.deep.equal(['stub-2']);
+    expect(detailGets).to.equal(2);
+  });
+
   it('findOwnedPlaylistIdsByName resolves root-relative links.next against apiBase', async () => {
     let page = 0;
     const mockFetch = async (url: string) => {
@@ -268,7 +326,7 @@ describe('TidalClient (mock fetch)', () => {
         expect(String(url)).to.include('/relationships/items');
         return new Response(
           JSON.stringify({
-            data: [{ id: 't1', type: 'tracks' }],
+            data: [{ id: 't1', type: 'tracks', meta: { itemId: 'pi-1' } }],
             links: {
               next: 'https://openapi.tidal.com/v2/playlists/pl-x/relationships/items?page%5Bcursor%5D=n',
             },
@@ -279,8 +337,8 @@ describe('TidalClient (mock fetch)', () => {
       return new Response(
         JSON.stringify({
           data: [
-            { id: 'v1', type: 'videos' },
-            { id: 't2', type: 'tracks' },
+            { id: 'v1', type: 'videos', meta: { itemId: 'pi-2' } },
+            { id: 't2', type: 'tracks', meta: { itemId: 'pi-3' } },
           ],
         }),
         { status: 200 },
@@ -289,9 +347,9 @@ describe('TidalClient (mock fetch)', () => {
     const c = new TidalClient(cfg(), 'tok', 0, mockFetch as typeof fetch);
     const refs = await c.getPlaylistItemResourceRefs('pl-x');
     expect(refs).to.deep.equal([
-      { type: 'tracks', id: 't1' },
-      { type: 'videos', id: 'v1' },
-      { type: 'tracks', id: 't2' },
+      { type: 'tracks', id: 't1', itemId: 'pi-1' },
+      { type: 'videos', id: 'v1', itemId: 'pi-2' },
+      { type: 'tracks', id: 't2', itemId: 'pi-3' },
     ]);
   });
 
@@ -302,7 +360,7 @@ describe('TidalClient (mock fetch)', () => {
       if (n === 1) {
         return new Response(
           JSON.stringify({
-            data: [{ id: 't1', type: 'tracks' }],
+            data: [{ id: 't1', type: 'tracks', meta: { itemId: 'pi-1' } }],
             links: {
               next: '/playlists/pl-x/relationships/items?page%5Bcursor%5D=n',
             },
@@ -317,19 +375,23 @@ describe('TidalClient (mock fetch)', () => {
     };
     const c = new TidalClient(cfg(), 'tok', 0, mockFetch as typeof fetch);
     const refs = await c.getPlaylistItemResourceRefs('pl-x');
-    expect(refs).to.deep.equal([{ type: 'tracks', id: 't1' }]);
+    expect(refs).to.deep.equal([{ type: 'tracks', id: 't1', itemId: 'pi-1' }]);
     expect(n).to.equal(2);
   });
 
   it('removePlaylistItems sends DELETE chunks of at most 20 refs', async () => {
     const batchSizes: number[] = [];
+    const deleteBodies: { data: { id: string; meta: { itemId: string } }[] }[] = [];
     const methods: string[] = [];
     const mockFetch = async (url: string, init?: RequestInit) => {
       if (String(url).includes('/relationships/items')) {
         methods.push(init?.method ?? 'GET');
         if (init?.method === 'DELETE') {
-          const body = JSON.parse(String(init?.body ?? '{}')) as { data: { id: string }[] };
+          const body = JSON.parse(String(init?.body ?? '{}')) as {
+            data: { id: string; meta: { itemId: string } }[];
+          };
           batchSizes.push(body.data.length);
+          deleteBodies.push(body);
         }
         return new Response('', { status: 200 });
       }
@@ -339,9 +401,20 @@ describe('TidalClient (mock fetch)', () => {
     const refs = Array.from({ length: 25 }, (_, i) => ({
       type: 'tracks',
       id: `t${i}`,
+      itemId: `pi-${i}`,
     }));
     await c.removePlaylistItems('pl-1', refs);
     expect(methods.filter((m) => m === 'DELETE')).to.have.length(2);
     expect(batchSizes).to.deep.equal([20, 5]);
+    expect(deleteBodies[0]!.data[0]).to.deep.equal({
+      type: 'tracks',
+      id: 't0',
+      meta: { itemId: 'pi-0' },
+    });
+    expect(deleteBodies[1]!.data[0]).to.deep.equal({
+      type: 'tracks',
+      id: 't20',
+      meta: { itemId: 'pi-20' },
+    });
   });
 });

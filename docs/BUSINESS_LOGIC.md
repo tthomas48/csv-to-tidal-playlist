@@ -46,6 +46,7 @@
 - **Same title as an existing playlist:** After tracks are resolved, the tool lists your playlists with `GET /v2/playlists?filter[owners.id]=me` (TIDAL’s alias for the authenticated user) and compares **exact** playlist `name` to `--playlist-name` (or the default dated title). If none match, it creates a new playlist; if one or more match, it prompts or uses `--on-duplicate` (`replace` clears items then adds, `append` adds, `skip` does nothing).
 - Tracks are appended in **CSV row order**; within a row, order follows the merge rule above (not raw TIDAL top order).
 - Items are added via repeated `POST …/relationships/items` calls; each request body’s `data` array may contain **at most 20** track references (TIDAL limit). The client splits larger playlists automatically.
+- **Replace (clear items):** `DELETE …/relationships/items` requires each entry to include `meta.itemId` (the playlist-row id from `GET …/relationships/items`, not the track id). The client reads `meta.itemId` when listing items and sends it on delete, in batches of 20.
 
 ## Row decisions file (`--save-decisions` / `--replay-decisions`)
 
