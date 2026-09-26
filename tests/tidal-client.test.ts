@@ -160,6 +160,64 @@ describe('TidalClient (mock fetch)', () => {
     expect(n).to.equal(2);
   });
 
+  it('getArtistRecentTracks falls back to include=tracks and sorts by createdAt when albums include is rejected', async () => {
+    const urls: string[] = [];
+    const mockFetch = async (url: string) => {
+      urls.push(String(url));
+      if (String(url).includes('include=tracks,albums')) {
+        return new Response(
+          '{"errors":[{"detail":"Invalid include path \'albums\'"}]}',
+          { status: 400 },
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          data: [
+            { id: 'old', type: 'tracks' },
+            { id: 'new', type: 'tracks' },
+          ],
+          included: [
+            { id: 'old', type: 'tracks', attributes: { title: 'Old', createdAt: '2008-09-03T09:41:38Z' } },
+            { id: 'new', type: 'tracks', attributes: { title: 'New', createdAt: '2025-05-01T00:00:00Z' } },
+          ],
+        }),
+        { status: 200 },
+      );
+    };
+    const c = new TidalClient(cfg(), 'tok', 0, mockFetch as typeof fetch);
+    const tracks = await c.getArtistRecentTracks('a', 5);
+    expect(tracks.map((t) => t.id)).to.deep.equal(['new', 'old']);
+    expect(urls).to.have.length(3);
+    expect(urls[2]).to.match(/include=tracks$/);
+  });
+
+  it('getArtistCatalogTracks follows links.next up to maxTracks', async () => {
+    let n = 0;
+    const page = (ids: string[], next?: string) =>
+      new Response(
+        JSON.stringify({
+          data: ids.map((id) => ({ id, type: 'tracks' })),
+          included: ids.map((id) => ({ id, type: 'tracks', attributes: { title: `T${id}` } })),
+          links: next ? { next } : {},
+        }),
+        { status: 200 },
+      );
+    const mockFetch = async (url: string) => {
+      n += 1;
+      if (n === 1) {
+        expect(String(url)).to.include('/artists/a/relationships/tracks');
+        expect(String(url)).to.match(/include=tracks$/);
+        return page(['1', '2'], '/artists/a/relationships/tracks?page%5Bcursor%5D=c1');
+      }
+      expect(String(url)).to.equal('https://openapi.tidal.com/v2/artists/a/relationships/tracks?page%5Bcursor%5D=c1');
+      return page(['2', '3', '4'], '/artists/a/relationships/tracks?page%5Bcursor%5D=c2');
+    };
+    const c = new TidalClient(cfg(), 'tok', 0, mockFetch as typeof fetch);
+    const tracks = await c.getArtistCatalogTracks('a', 3);
+    expect(tracks.map((t) => t.id)).to.deep.equal(['1', '2', '3']);
+    expect(n).to.equal(2);
+  });
+
   it('createPlaylist returns id', async () => {
     const mockFetch = async () =>
       new Response(

@@ -1,7 +1,7 @@
 import { expect } from 'chai';
 import type { Setlist, SetlistFmArtist, SetlistFmClient } from '../src/setlistfm/client.js';
 import { selectSetlistTracksForArtistRow } from '../src/selectSetlistTracks.js';
-import type { TidalClient, TrackSummary } from '../src/tidal/client.js';
+import { TidalApiError, type TidalClient, type TrackSummary } from '../src/tidal/client.js';
 
 type FakeTidalOpts = {
   catalog?: TrackSummary[];
@@ -13,6 +13,9 @@ function fakeTidal(opts: FakeTidalOpts = {}) {
   const client = {
     async getArtistRecentTracks(_artistId: string, limit: number) {
       return (opts.catalog ?? []).slice(0, limit);
+    },
+    async getArtistCatalogTracks(_artistId: string, maxTracks: number) {
+      return (opts.catalog ?? []).slice(0, maxTracks);
     },
     async searchArtistTracks(query: string) {
       searches.push(query);
@@ -108,6 +111,21 @@ describe('selectSetlistTracksForArtistRow', () => {
     const out = await selectSetlistTracksForArtistRow({ tidal: tidal.client, setlistFm: sf.client, rng }, row);
     expect(out.slice(0, 2).map((t) => t.id)).to.deep.equal(['t-a', 't-b']);
     expect(tidal.searches).to.deep.equal(['The Band A Song']);
+  });
+
+  it('stops searching for the row after a 4xx search error', async () => {
+    const tidal = fakeTidal({
+      search: () => {
+        throw new TidalApiError('bad search', 400);
+      },
+    });
+    const sf = fakeSetlistFm({
+      artists: [{ mbid: 'm1', name: 'The Band' }],
+      pages: [[show('a', '01-09-2026', ['X1', 'X2', 'X3'])]],
+    });
+    const out = await selectSetlistTracksForArtistRow({ tidal: tidal.client, setlistFm: sf.client, rng }, row);
+    expect(tidal.searches).to.deep.equal(['The Band X1']);
+    expect(out.map((t) => t.id).sort()).to.deep.equal(['top1', 'top2', 'top3']);
   });
 
   it('backfills from the default mix without duplicating titles', async () => {

@@ -109,27 +109,58 @@ export class TidalClient {
     return fromIncluded.slice(0, limit);
   }
 
+  /** GET the first URL that isn't rejected with 400 (TIDAL has dropped params/includes over time). */
+  private async getFirstAccepted(urls: string[]): Promise<JsonApiDocument> {
+    for (let i = 0; ; i++) {
+      try {
+        return (await this.requestJson('GET', urls[i]!)) as JsonApiDocument;
+      } catch (e) {
+        if (!(e instanceof TidalApiError && e.status === 400) || i === urls.length - 1) throw e;
+      }
+    }
+  }
+
+  private artistTracksUrl(artistId: string, include: string): string {
+    const cc = encodeURIComponent(this.cfg.countryCode);
+    return `${this.cfg.apiBase}/artists/${encodeURIComponent(
+      artistId,
+    )}/relationships/tracks?countryCode=${cc}&collapseBy=NONE&include=${include}`;
+  }
+
   /**
    * Up to `limit` tracks biased toward newest catalog releases.
-   * Uses `include=tracks,albums` and sorts by track `streamStartDate` / `releaseDate` or primary album `releaseDate`.
+   * Tries `include=tracks,albums` (with, then without `page[size]`), then `include=tracks` when
+   * TIDAL rejects the albums include. Sorts by track `streamStartDate` / `releaseDate` /
+   * `streamStartAt`, primary album `releaseDate`, then track `createdAt`.
    * If no dates are present, falls back to the relationship document order (same as top-tracks ordering).
    */
   async getArtistRecentTracks(artistId: string, limit: number): Promise<TrackSummary[]> {
-    const cc = encodeURIComponent(this.cfg.countryCode);
-    const basePath = `${this.cfg.apiBase}/artists/${encodeURIComponent(
-      artistId,
-    )}/relationships/tracks?countryCode=${cc}&collapseBy=NONE&include=tracks,albums`;
-    let doc: JsonApiDocument;
-    try {
-      doc = (await this.requestJson('GET', `${basePath}&page[size]=100`)) as JsonApiDocument;
-    } catch (e) {
-      if (e instanceof TidalApiError && e.status === 400) {
-        doc = (await this.requestJson('GET', basePath)) as JsonApiDocument;
-      } else {
-        throw e;
-      }
-    }
+    const withAlbums = this.artistTracksUrl(artistId, 'tracks,albums');
+    const doc = await this.getFirstAccepted([
+      `${withAlbums}&page[size]=100`,
+      withAlbums,
+      this.artistTracksUrl(artistId, 'tracks'),
+    ]);
     return pickRecentTracksFromRelationshipDoc(doc, limit);
+  }
+
+  /** Up to `maxTracks` of the artist's tracks in relationship order, following `links.next`. */
+  async getArtistCatalogTracks(artistId: string, maxTracks: number): Promise<TrackSummary[]> {
+    const out: TrackSummary[] = [];
+    const seen = new Set<string>();
+    let url: string | undefined = this.artistTracksUrl(artistId, 'tracks');
+    while (url && out.length < maxTracks) {
+      const doc = (await this.requestJson('GET', url)) as JsonApiDocument;
+      for (const r of hydrateIdentifiers(doc, doc.included)) {
+        if (r.type !== 'tracks' || seen.has(r.id)) continue;
+        const t = parseTrack(r);
+        if (!t) continue;
+        seen.add(t.id);
+        out.push(t);
+      }
+      url = doc.links?.next ? resolveJsonApiNextUrl(this.cfg.apiBase, doc.links.next) : undefined;
+    }
+    return out.slice(0, maxTracks);
   }
 
   /**
@@ -354,7 +385,7 @@ function trackReleaseTimeMs(r: JsonApiResource, included: JsonApiResource[] | un
     const ms = parseInstantMs(album?.attributes?.releaseDate);
     if (ms > 0) return ms;
   }
-  return 0;
+  return parseInstantMs(attrs.createdAt);
 }
 
 function dedupeTrackIdsPreserveOrder(tracks: TrackSummary[]): TrackSummary[] {

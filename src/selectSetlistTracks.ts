@@ -8,10 +8,10 @@ import {
   recentNonEmptySetlists,
   type RankedSong,
 } from './setlistRanking.js';
-import type { TidalClient, TrackSummary } from './tidal/client.js';
+import { TidalApiError, type TidalClient, type TrackSummary } from './tidal/client.js';
 
 export const ROW_TRACK_LIMIT = 5;
-/** Catalog page size used as the primary match pool. */
+/** Max catalog tracks (paged, 20 per TIDAL page) used as the primary match pool. */
 export const SETLIST_CATALOG_SIZE = 100;
 /** Max per-song TIDAL searches for setlist songs missing from the catalog page. */
 export const MAX_SETLIST_SEARCHES = 5;
@@ -66,7 +66,7 @@ async function pickSetlistTracks(deps: SetlistSelectDeps, row: SetlistSelectRow)
 
   let catalog: TrackSummary[] = [];
   try {
-    catalog = await deps.tidal.getArtistRecentTracks(row.artistId, SETLIST_CATALOG_SIZE);
+    catalog = await deps.tidal.getArtistCatalogTracks(row.artistId, SETLIST_CATALOG_SIZE);
   } catch (e) {
     console.warn(`[setlist] ${row.artistName}: catalog fetch failed`, e);
   }
@@ -90,6 +90,12 @@ async function pickSetlistTracks(deps: SetlistSelectDeps, row: SetlistSelectRow)
         picks.push({ rank: ranked.indexOf(song), track });
       }
     } catch (e) {
+      if (e instanceof TidalApiError && e.status >= 400 && e.status < 500) {
+        console.warn(
+          `[setlist] ${row.artistName}: TIDAL track search rejected (${e.status}); skipping search for this row`,
+        );
+        break;
+      }
       console.warn(`[setlist] ${row.artistName}: search for "${song.name}" failed`, e);
     }
   }
