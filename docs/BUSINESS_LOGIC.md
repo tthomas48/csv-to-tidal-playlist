@@ -40,6 +40,20 @@
 - **False split:** Two versions of the “same” song with unrelated titles will not dedupe (no ISRC or audio fingerprinting).
 - **Replay:** `--replay-decisions` reuses the **saved track ids** from a prior run by default; it does not re-run random selection or re-fetch recent tracks. **`--replay-regenerate-tracks`** (with `--replay-decisions` only) keeps the saved artist but picks a **new** track set each run.
 
+## Setlist mix (`--mix setlist`)
+
+Opt-in alternative to the per-row mix above; `--mix default` is unchanged. Requires `SETLISTFM_API_KEY` (checked at startup). Design notes: [SETLIST_MIX.md](SETLIST_MIX.md).
+
+- **Artist match:** After the TIDAL artist is chosen, search setlist.fm (`GET /search/artists?artistName=…&sort=relevance`) by the **TIDAL artist name**. Accept only an **exact** match (trimmed, whitespace-collapsed, case-insensitive) on the TIDAL name, then on the **CSV cell**. If the CSV cell differs from the TIDAL name and nothing matched, search once more by the CSV cell. No exact match → the row uses the default mix (never guesses).
+- **Show window:** `GET /artist/{mbid}/setlists?p=1` (20 per page, newest first). Setlists are sorted by `eventDate` (`dd-MM-yyyy`) descending, and only those with **at least one non-tape song** count; the first **`--setlist-shows`** (default 5) form the window. Page 2 is fetched only if page 1 is full (20 setlists) and has fewer non-empty shows than the window.
+- **Ranking:** Songs are grouped by a **match key** (`songMatchKey`: the canonical title rules above plus dropping ` - Remastered …` / ` - Live …` style suffixes, diacritics, apostrophes/quotes and punctuation, and `&` → `and`). Score = number of shows in the window that played the song; a song played twice in one show (e.g. a reprise) counts once. Ties: the song from the **most recent** show wins, then its **position** in that show. `tape` songs (intro/outro recordings) are excluded.
+- **Covers:** kept, but only when **this** TIDAL artist has a track with the same match key (matching never looks outside the artist).
+- **Matching to TIDAL:** Primary pool is one catalog page, `getArtistRecentTracks(artistId, 100)`; each ranked song takes the first catalog track with an equal match key (no track id is used twice). For songs not in that page, up to **5** searches `"{artist name} {song}"` via `searchResults/…/relationships/tracks`; hits are kept only if credited to the artist (relationship data, or one batched `GET /tracks?filter[id]=…&include=artists`) **and** their match key equals the song’s. Final setlist picks are ordered by rank, capped at **5**.
+- **Backfill:** If fewer than 5 setlist tracks were found, the default mix (`selectTracksForArtistRow`) runs and its tracks are appended in order, skipping track ids or match keys already present, until 5.
+- **Failures:** setlist.fm errors (after the shared 429/5xx retry) or missing data log a `[setlist]` warning and the row uses the default mix; the import never fails because of setlist.fm. Each row logs `[setlist] {artist}: N from setlist (S shows), M from mix`.
+- **Decisions file:** unchanged. Saved `trackIds` are the final list regardless of mix. `--replay-regenerate-tracks --mix setlist` re-runs the setlist pipeline for saved artists.
+- **Throttling:** setlist.fm calls use their own gate (`SETLISTFM_MIN_INTERVAL_MS`, default 600 ms) and the same retry/backoff rules as TIDAL.
+
 ## Playlist
 
 - One playlist is created after all rows are processed, unless `--dry-run` is set.
@@ -57,4 +71,4 @@
 ## Throttling and retries
 
 - A **minimum interval** (default 350 ms) is enforced between completed TIDAL HTTP calls.
-- On **429** or **5xx**, the client retries with exponential backoff and jitter, honoring **`Retry-After`** when parseable.
+- On **429** or **5xx**, the client retries with exponential backoff and jitter, honoring **`Retry-After`** when parseable. Each retry attempt is scheduled on the request gate separately (shared `fetchTextWithRetry`), so a retry never waits behind the request that triggered it.

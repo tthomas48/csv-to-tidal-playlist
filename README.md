@@ -1,6 +1,6 @@
 # CSV → TIDAL playlist
 
-CLI that reads artist names from a CSV (by default **no header row**; **column 1** is the name on each line), lets you pick the right TIDAL artist (with preview tracks), and builds **one** playlist with **up to five tracks per row**: two random picks from a **deduped** slice of the artist’s top five relationship tracks, plus three random picks from their **ten most recent** catalog tracks (by release/stream date when the API provides it), with title deduping against the top slice. Details: [docs/BUSINESS_LOGIC.md](docs/BUSINESS_LOGIC.md).
+CLI that reads artist names from a CSV (by default **no header row**; **column 1** is the name on each line), lets you pick the right TIDAL artist (with preview tracks), and builds **one** playlist with **up to five tracks per row**: two random picks from a **deduped** slice of the artist’s top five relationship tracks, plus three random picks from their **ten most recent** catalog tracks (by release/stream date when the API provides it), with title deduping against the top slice. With `--mix setlist`, rows instead start from the artist’s most-played songs across recent [setlist.fm](https://www.setlist.fm/) shows. Details: [docs/BUSINESS_LOGIC.md](docs/BUSINESS_LOGIC.md).
 
 ## Prerequisites
 
@@ -39,6 +39,10 @@ pnpm run start -- import --csv ./artists.csv --save-decisions ./import-decisions
 pnpm run start -- import --csv ./artists.csv --replay-decisions ./import-decisions.jsonl
 # Same artists, but new track picks (still no search / artist TUI when rows match)
 pnpm run start -- import --csv ./artists.csv --replay-decisions ./import-decisions.jsonl --replay-regenerate-tracks
+# Pick each artist's most-played songs from their last 5 setlist.fm shows (needs SETLISTFM_API_KEY)
+pnpm run start -- import --csv ./artists.csv --mix setlist
+# Same, but rank across the last 10 shows and re-use saved artist picks
+pnpm run start -- import --csv ./artists.csv --replay-decisions ./import-decisions.jsonl --replay-regenerate-tracks --mix setlist --setlist-shows 10
 ```
 
 Options:
@@ -51,6 +55,16 @@ Options:
 - `--save-decisions <path>` — truncate then append one JSON line per resolved row (for replay after a crash or to avoid the TUI later).
 - `--replay-decisions <path>` — reuse saved outcomes when row index and query match the CSV (combine with the same `--csv` / column flags as the original run).
 - `--replay-regenerate-tracks` — with `--replay-decisions` only: keep each saved **artist** but re-fetch catalog and re-run track selection (new titles/ids); still no search or artist picker for matching rows.
+- `--mix <default|setlist>` — track source per row. `default` (the default) is the top + recent mix above. `setlist` picks the songs played most often across the artist’s recent [setlist.fm](https://www.setlist.fm/) shows, matched to that artist’s TIDAL tracks, and fills any remaining slots from the default mix. Rows with no setlist.fm match fall back to the default mix.
+- `--setlist-shows <n>` — with `--mix setlist`: how many recent shows (that have songs listed) to rank across (default `5`).
+
+### setlist.fm API key (for `--mix setlist`)
+
+1. Create a free [setlist.fm](https://www.setlist.fm/) account.
+2. Apply for an API key at [setlist.fm/settings/api](https://www.setlist.fm/settings/api). The standard key is free for **non-commercial** use.
+3. Put it in `.env` as `SETLISTFM_API_KEY=...` (see [`.env.example`](.env.example)).
+
+setlist.fm is rate limited; the CLI waits `SETLISTFM_MIN_INTERVAL_MS` (default `600`) between calls and retries `429` responses. How ranking and matching work: [docs/SETLIST_MIX.md](docs/SETLIST_MIX.md).
 
 Tokens are stored at `~/.config/csv-to-tidal-playlist/tokens.json` by default (`TIDAL_TOKEN_PATH` overrides). Treat that file as a secret.
 
