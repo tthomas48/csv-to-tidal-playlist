@@ -1,7 +1,8 @@
 import type { AppConfig } from '../config.js';
 import type { JsonApiDocument, JsonApiResource } from '../types.js';
 import { asArray, findIncluded, hydrateIdentifiers } from '../jsonapi.js';
-import { RequestGate, computeBackoffMs, parseRetryAfterMs, sleep } from '../rateLimit.js';
+import { fetchTextWithRetry } from '../httpRetry.js';
+import { RequestGate } from '../rateLimit.js';
 
 const JSON_HEADERS = {
   Accept: 'application/vnd.api+json',
@@ -64,37 +65,21 @@ export class TidalClient {
     this.accessToken = token;
   }
 
-  private async requestJson(
-    method: string,
-    url: string,
-    body?: unknown,
-    attempt = 0,
-  ): Promise<unknown> {
-    return this.gate.schedule(async () => {
-      const headers: Record<string, string> = {
-        ...JSON_HEADERS,
-        Authorization: `Bearer ${this.accessToken}`,
-      };
-      const res = await this.fetchImpl(url, {
-        method,
-        headers,
-        body: body == null ? undefined : JSON.stringify(body),
-      });
-      const text = await res.text();
-      if (res.status === 429 || (res.status >= 500 && res.status < 600)) {
-        const ra = parseRetryAfterMs(res.headers.get('retry-after'), Date.now());
-        const backoff = ra ?? computeBackoffMs(attempt, 500, 30_000);
-        if (attempt < 6) {
-          await sleep(backoff);
-          return this.requestJson(method, url, body, attempt + 1);
-        }
-      }
-      if (!res.ok) {
-        throw new TidalApiError(`TIDAL API ${method} ${url} → ${res.status}`, res.status, text);
-      }
-      if (!text) return null;
-      return JSON.parse(text) as unknown;
-    });
+  private async requestJson(method: string, url: string, body?: unknown): Promise<unknown> {
+    const headers: Record<string, string> = {
+      ...JSON_HEADERS,
+      Authorization: `Bearer ${this.accessToken}`,
+    };
+    const res = await fetchTextWithRetry(
+      url,
+      { method, headers, body: body == null ? undefined : JSON.stringify(body) },
+      { gate: this.gate, fetchImpl: this.fetchImpl },
+    );
+    if (!res.ok) {
+      throw new TidalApiError(`TIDAL API ${method} ${url} → ${res.status}`, res.status, res.text);
+    }
+    if (!res.text) return null;
+    return JSON.parse(res.text) as unknown;
   }
 
   /** Returns artist hits for a free-text query (search results order). */
