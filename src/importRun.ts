@@ -13,6 +13,8 @@ import { findDefaultArtistListIndex } from './defaultArtistIndex.js';
 import { loadOrRefreshAccessToken } from './oauth/session.js';
 import { formatArtistOption } from './pickerOptions.js';
 import { selectTracksForArtistRow } from './selectRowTracks.js';
+import { selectSetlistTracksForArtistRow } from './selectSetlistTracks.js';
+import { SetlistFmClient } from './setlistfm/client.js';
 import { TidalClient, type ArtistSummary, type TrackSummary } from './tidal/client.js';
 
 export type ImportOptions = {
@@ -36,7 +38,14 @@ export type ImportOptions = {
   replayRegenerateTracks?: boolean;
   /** When a playlist with the same title already exists: replace, append, or skip (non-interactive / --auto-first). */
   onDuplicate?: 'replace' | 'append' | 'skip';
+  /** Track source per row: default top + recent mix, or setlist.fm most-played with mix backfill. */
+  mix?: TrackMix;
+  /** With `mix: 'setlist'`: number of recent non-empty shows to rank across (default 5). */
+  setlistShows?: number;
 };
+
+export type TrackMix = 'default' | 'setlist';
+export const DEFAULT_SETLIST_SHOWS = 5;
 
 export async function importArtistsFromCsv(opts: ImportOptions): Promise<void> {
   if (opts.saveDecisionsPath && opts.replayDecisionsPath) {
@@ -47,11 +56,41 @@ export async function importArtistsFromCsv(opts: ImportOptions): Promise<void> {
   if (opts.replayRegenerateTracks && !opts.replayDecisionsPath) {
     throw new Error('replayRegenerateTracks requires replayDecisionsPath (--replay-decisions)');
   }
+  const setlistShows = opts.setlistShows ?? DEFAULT_SETLIST_SHOWS;
+  if (!Number.isInteger(setlistShows) || setlistShows < 1) {
+    throw new Error('setlistShows must be a positive integer');
+  }
   const cfg = loadConfig(
     opts.minIntervalMs != null ? { minIntervalMs: opts.minIntervalMs } : {},
   );
+  if (opts.mix === 'setlist' && !cfg.setlistFmApiKey) {
+    throw new Error(
+      'mix "setlist" requires SETLISTFM_API_KEY (free key: https://www.setlist.fm/settings/api)',
+    );
+  }
   const token = await loadOrRefreshAccessToken(cfg);
   const client = new TidalClient(cfg, token, opts.minIntervalMs);
+  const setlistFm =
+    opts.mix === 'setlist'
+      ? new SetlistFmClient({
+          apiKey: cfg.setlistFmApiKey!,
+          apiBase: cfg.setlistFmApiBase,
+          minIntervalMs: cfg.setlistFmMinIntervalMs,
+        })
+      : null;
+
+  const selectTracks = (
+    query: string,
+    artistId: string,
+    artistName: string,
+    rawTopFive: TrackSummary[],
+  ): Promise<TrackSummary[]> =>
+    setlistFm
+      ? selectSetlistTracksForArtistRow(
+          { tidal: client, setlistFm },
+          { artistId, artistName, query, rawTopFive, shows: setlistShows },
+        )
+      : selectTracksForArtistRow(client, artistId, rawTopFive);
   const queries = await readArtistRows(opts.csvPath, {
     column: opts.column,
     skipFirstRow: opts.skipFirstRow,
@@ -93,7 +132,7 @@ export async function importArtistsFromCsv(opts: ImportOptions): Promise<void> {
         chosenId = replay.artistId;
         if (opts.replayRegenerateTracks) {
           topFive = await client.getArtistTopTracks(chosenId, 5);
-          topFive = await selectTracksForArtistRow(client, chosenId, topFive);
+          topFive = await selectTracks(query, chosenId, replay.artistName, topFive);
           if (topFive.length === 0) {
             console.warn(`[no-tracks] ${query} (artist ${chosenId}, replay-regenerate-tracks)`);
             await persist({
@@ -179,7 +218,12 @@ export async function importArtistsFromCsv(opts: ImportOptions): Promise<void> {
         topFive = match?.tracks ?? [];
       }
 
-      topFive = await selectTracksForArtistRow(client, chosenId, topFive);
+      topFive = await selectTracks(
+        query,
+        chosenId,
+        candidates.find((c) => c.id === chosenId)?.name ?? query,
+        topFive,
+      );
 
       if (topFive.length === 0) {
         console.warn(`[no-tracks] ${query} (artist ${chosenId})`);

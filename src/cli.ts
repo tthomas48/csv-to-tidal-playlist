@@ -3,7 +3,7 @@ import { Command } from 'commander';
 import path from 'node:path';
 import { loadConfig } from './config.js';
 import { loadEnvFile } from './loadEnvFile.js';
-import { importArtistsFromCsv } from './importRun.js';
+import { DEFAULT_SETLIST_SHOWS, importArtistsFromCsv, type TrackMix } from './importRun.js';
 import { loginInteractive } from './oauth/login.js';
 
 loadEnvFile();
@@ -11,7 +11,9 @@ loadEnvFile();
 const program = new Command();
 program
   .name('csv-to-tidal')
-  .description('CSV artists → TIDAL playlist (deduped top + recent mix, up to 5 tracks per row)');
+  .description(
+    'CSV artists → TIDAL playlist (deduped top + recent mix, or most-played live songs via setlist.fm; up to 5 tracks per row)',
+  );
 
 program
   .command('login')
@@ -49,6 +51,17 @@ program
   )
   .option('--candidates <n>', 'Max artist candidates to fetch', (v) => parseInt(v, 10), 6)
   .option('--min-interval-ms <n>', 'Min delay between TIDAL API calls', (v) => parseInt(v, 10))
+  .option(
+    '--mix <mode>',
+    'Track source per row: default (top + recent) or setlist (most-played songs from recent setlist.fm shows, backfilled with default; needs SETLISTFM_API_KEY)',
+    'default',
+  )
+  .option(
+    '--setlist-shows <n>',
+    'With --mix setlist: recent shows (with songs) to rank across',
+    (v) => parseInt(v, 10),
+    DEFAULT_SETLIST_SHOWS,
+  )
   .action(async (opts: {
     csv: string;
     column: string;
@@ -62,7 +75,16 @@ program
     replayRegenerateTracks?: boolean;
     candidates: number;
     minIntervalMs?: number;
+    mix: string;
+    setlistShows: number;
   }) => {
+    const mix = opts.mix.trim();
+    if (mix !== 'default' && mix !== 'setlist') {
+      throw new Error('--mix must be default or setlist');
+    }
+    if (!Number.isInteger(opts.setlistShows) || opts.setlistShows < 1) {
+      throw new Error('--setlist-shows must be a positive integer');
+    }
     if (opts.saveDecisions && opts.replayDecisions) {
       if (path.resolve(opts.saveDecisions) === path.resolve(opts.replayDecisions)) {
         throw new Error('--save-decisions and --replay-decisions must not be the same file');
@@ -93,6 +115,8 @@ program
       saveDecisionsPath: opts.saveDecisions,
       replayDecisionsPath: opts.replayDecisions,
       replayRegenerateTracks: Boolean(opts.replayRegenerateTracks),
+      mix: mix as TrackMix,
+      setlistShows: opts.setlistShows,
     });
   });
 
