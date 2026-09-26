@@ -132,6 +132,42 @@ export class TidalClient {
     return pickRecentTracksFromRelationshipDoc(doc, limit);
   }
 
+  /**
+   * Track search restricted to tracks credited to `artistId`, in search-result order.
+   * Search only supports `include=tracks`, so artist credits come from relationship data when
+   * present, otherwise from one batched `GET /tracks?filter[id]=…&include=artists`.
+   */
+  async searchArtistTracks(query: string, artistId: string, limit = 10): Promise<TrackSummary[]> {
+    const q = encodeURIComponent(query);
+    const cc = encodeURIComponent(this.cfg.countryCode);
+    const url = `${this.cfg.apiBase}/searchResults/${q}/relationships/tracks?countryCode=${cc}&include=tracks`;
+    const doc = (await this.requestJson('GET', url)) as JsonApiDocument;
+    const hits = hydrateIdentifiers(doc, doc.included)
+      .filter((r) => r.type === 'tracks')
+      .slice(0, limit);
+    if (hits.length === 0) return [];
+
+    let artistIdsByTrack = new Map(hits.map((r) => [r.id, relationshipResourceIds(r, 'artists')]));
+    if (hits.some((r) => artistIdsByTrack.get(r.id)!.length === 0)) {
+      const ids = hits.map((r) => `filter[id]=${encodeURIComponent(r.id)}`).join('&');
+      const tracksDoc = (await this.requestJson(
+        'GET',
+        `${this.cfg.apiBase}/tracks?countryCode=${cc}&include=artists&${ids}`,
+      )) as JsonApiDocument;
+      artistIdsByTrack = new Map(
+        asArray(tracksDoc.data).map((r) => {
+          const res = r as JsonApiResource;
+          return [res.id, relationshipResourceIds(res, 'artists')];
+        }),
+      );
+    }
+
+    return hits
+      .filter((r) => artistIdsByTrack.get(r.id)?.includes(artistId))
+      .map(parseTrack)
+      .filter(Boolean) as TrackSummary[];
+  }
+
   async createPlaylist(name: string, description?: string): Promise<string> {
     const cc = encodeURIComponent(this.cfg.countryCode);
     const url = `${this.cfg.apiBase}/playlists?countryCode=${cc}`;
@@ -283,15 +319,20 @@ function parseTrack(r: JsonApiResource): TrackSummary | null {
   return { id: r.id, title: String(title) };
 }
 
+function relationshipResourceIds(r: JsonApiResource, relationshipName: string): string[] {
+  const data = (r as { relationships?: Record<string, { data?: unknown }> }).relationships?.[
+    relationshipName
+  ]?.data;
+  return asArray(data)
+    .map((d) => (d as { id?: unknown })?.id)
+    .filter((id): id is string => typeof id === 'string');
+}
+
 function firstRelationshipResourceId(
   r: JsonApiResource,
   relationshipName: string,
 ): string | undefined {
-  const data = (r as { relationships?: Record<string, { data?: unknown }> }).relationships?.[
-    relationshipName
-  ]?.data;
-  const first = asArray(data)[0] as { id?: string } | undefined;
-  return typeof first?.id === 'string' ? first.id : undefined;
+  return relationshipResourceIds(r, relationshipName)[0];
 }
 
 function parseInstantMs(v: unknown): number {
