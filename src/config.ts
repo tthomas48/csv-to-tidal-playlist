@@ -33,6 +33,10 @@ export type AppConfig = {
   ngrokDomain?: string;
   tokenPath: string;
   minIntervalMs: number;
+  /** setlist.fm API key; only required for `--mix setlist`. */
+  setlistFmApiKey?: string;
+  setlistFmApiBase: string;
+  setlistFmMinIntervalMs: number;
 };
 
 function env(name: string, fallback?: string): string {
@@ -120,6 +124,9 @@ export function loadConfig(overrides?: Partial<AppConfig>): AppConfig {
       process.env.TIDAL_TOKEN_PATH ??
       path.join(os.homedir(), '.config', 'csv-to-tidal-playlist', 'tokens.json'),
     minIntervalMs: Number(process.env.TIDAL_MIN_INTERVAL_MS ?? '350'),
+    setlistFmApiKey: process.env.SETLISTFM_API_KEY?.trim() || undefined,
+    setlistFmApiBase: process.env.SETLISTFM_API_BASE ?? 'https://api.setlist.fm/rest/1.0',
+    setlistFmMinIntervalMs: Number(process.env.SETLISTFM_MIN_INTERVAL_MS ?? '600'),
   };
   if (!base.clientId) {
     throw new Error('TIDAL_CLIENT_ID is required (export it or use a .env file).');

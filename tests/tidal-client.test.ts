@@ -16,6 +16,8 @@ function cfg(): AppConfig {
     tunnel: false,
     tokenPath: '/tmp/tokens.json',
     minIntervalMs: 0,
+    setlistFmApiBase: 'https://api.setlist.fm/rest/1.0',
+    setlistFmMinIntervalMs: 0,
   };
 }
 
