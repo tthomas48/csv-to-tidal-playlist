@@ -66,6 +66,42 @@ describe('fetchTextWithRetry', () => {
     expect(calls()).to.equal(1);
   });
 
+  it('retries network errors, then rethrows after maxRetries', async () => {
+    let n = 0;
+    const flaky = (async () => {
+      n += 1;
+      if (n < 3) throw new TypeError('fetch failed');
+      return new Response('back', { status: 200 });
+    }) as unknown as typeof fetch;
+    const res = await fetchTextWithRetry('https://x/y', { method: 'GET' }, {
+      gate: new RequestGate(0),
+      fetchImpl: flaky,
+      baseBackoffMs: 1,
+      maxBackoffMs: 2,
+    });
+    expect(res.text).to.equal('back');
+    expect(n).to.equal(3);
+
+    let m = 0;
+    const down = (async () => {
+      m += 1;
+      throw new TypeError('fetch failed');
+    }) as unknown as typeof fetch;
+    try {
+      await fetchTextWithRetry('https://x/y', { method: 'GET' }, {
+        gate: new RequestGate(0),
+        fetchImpl: down,
+        maxRetries: 2,
+        baseBackoffMs: 1,
+        maxBackoffMs: 2,
+      });
+      expect.fail('expected throw');
+    } catch (e) {
+      expect((e as Error).message).to.equal('fetch failed');
+      expect(m).to.equal(3);
+    }
+  });
+
   it('returns the last response after maxRetries', async () => {
     const { fetchImpl, calls } = sequenceFetch([
       () => new Response('busy', { status: 429, headers: { 'Retry-After': '0' } }),
